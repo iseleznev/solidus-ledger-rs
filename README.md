@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="solidus-logo.svg" alt="Solidus Ledger" width="320">
+</p>
+
 # Solidus Ledger
 
 > Financial-grade double-entry ledger engine in Rust.  
