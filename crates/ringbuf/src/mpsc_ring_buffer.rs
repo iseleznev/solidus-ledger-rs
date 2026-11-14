@@ -86,7 +86,7 @@ unsafe impl<T: Slot> Sync for MpscRingBuffer<T> {}
 
 impl<T: Slot> MpscRingBuffer<T> {
     pub fn new(capacity: usize) -> std::io::Result<Self> {
-        assert!(capacity.is_power_of_two(), "capacity must be a power of two");
+        assert!(capacity.is_power_of_two(), "capacity of MpscRingBuffer must be a power of two");
         #[cfg(not(feature = "loom"))]
         const { RbSlot::<T>::assert_layout(); }
 

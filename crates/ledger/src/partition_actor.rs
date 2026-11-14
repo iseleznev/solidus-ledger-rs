@@ -264,6 +264,28 @@ mod tests {
     const PARTITION_VERSION_TABLE_K0: u64 = 0xAAAABBBBCCCCDDDD;
     const PARTITION_VERSION_TABLE_K1: u64 = 0x1111222233334444;
 
+    /// Capacity of every ring a test in this module builds.
+    ///
+    /// A ring asserts a power of two, and a producer blocks on a full
+    /// one: the value has to stay above the number of slots any single
+    /// test stages, or the staging loop never returns.
+    const RING_CAPACITY: usize = 64;
+
+    /// How many slots a test drains in one call, and the batch size the
+    /// component under test is built with.
+    ///
+    /// Set to the ring's capacity so a single drain always empties what
+    /// the test staged and an assertion over the result cannot miss a
+    /// slot left behind.
+    const BATCH_SIZE: usize = 64;
+
+    /// Slot count of the accounts table a test stages its handful of
+    /// accounts into.
+    const PARTITION_ACCOUNTS_HASH_TABLE_CAPACITY: usize = 64;
+
+    /// Slot count of the version table that rides alongside it.
+    const PARTITION_VERSION_TABLE_CAPACITY: usize = 64;
+
     static mut TEST_PVT_TAIL: u64 = 0;
 
     fn account_id(val: u64) -> [u8; 16] {
@@ -288,20 +310,20 @@ mod tests {
     impl ActorRingBuffersHolder {
         fn new() -> Self {
             Self {
-                partition_rb: MpscRingBuffer::<PartitionSlot>::new(64).unwrap(),
-                coordinator_rbs: vec![MpscRingBuffer::<CoordinatorSlot>::new(64).unwrap()],
-                ls_writer_rbs: vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()],
+                partition_rb: MpscRingBuffer::<PartitionSlot>::new(RING_CAPACITY).unwrap(),
+                coordinator_rbs: vec![MpscRingBuffer::<CoordinatorSlot>::new(RING_CAPACITY).unwrap()],
+                ls_writer_rbs: vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()],
             }
         }
 
         fn actor(&self) -> PartitionActor<'_> {
             let partition_accounts_hash_table = PartitionAccountsHashTable::new(
-                64,
+                PARTITION_ACCOUNTS_HASH_TABLE_CAPACITY,
                 PARTITION_ACCOUNTS_HASH_TABLE_K0,
                 PARTITION_ACCOUNTS_HASH_TABLE_K1,
             ).unwrap();
             let partition_version_table = PartitionVersionTable::new(
-                64,
+                PARTITION_VERSION_TABLE_CAPACITY,
                 PARTITION_VERSION_TABLE_K0,
                 PARTITION_VERSION_TABLE_K1,
             ).unwrap();
@@ -317,7 +339,7 @@ mod tests {
                 &self.coordinator_rbs,
                 partition_version_table_tail,
                 &self.ls_writer_rbs,
-                64,
+                BATCH_SIZE,
             )
         }
     }
@@ -520,7 +542,7 @@ mod tests {
         let slot = make_partition_slot(account_id(1), 500, ENTRY_TYPE_DEBIT, 1);
         actor.handle_prepare(&slot);
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.slot(0).msg_type, COORD_PREPARE_SUCCESS);
         assert_eq!(batch.slot(0).gsn, 1);
@@ -535,7 +557,7 @@ mod tests {
         let slot = make_partition_slot(account_id(1), 500, ENTRY_TYPE_DEBIT, 1);
         actor.handle_prepare(&slot);
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.slot(0).msg_type, COORD_PREPARE_FAIL);
         assert_eq!(batch.slot(0).reason, REJECT_INSUFFICIENT_FUNDS);
@@ -565,7 +587,7 @@ mod tests {
             assert_eq!((*account).last_gsn, 1);
         }
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.slot(0).msg_type, COORD_COMMIT_SUCCESS);
         batch.release();
@@ -592,7 +614,7 @@ mod tests {
             assert_eq!((*account).ordinal, 1);
         }
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.slot(0).msg_type, COORD_COMMIT_SUCCESS);
         batch.release();
@@ -619,7 +641,7 @@ mod tests {
             assert_eq!((*account).ordinal, 0);
         }
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.slot(0).msg_type, COORD_ROLLBACK_SUCCESS);
         batch.release();
@@ -645,7 +667,7 @@ mod tests {
             assert_eq!((*account).ordinal, 0);
         }
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.slot(0).msg_type, COORD_ROLLBACK_SUCCESS);
         batch.release();
@@ -669,7 +691,7 @@ mod tests {
             assert_eq!((*account).balance, 1000);
         }
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.slot(0).msg_type, COORD_PREPARE_SUCCESS);
         batch.release();
 
@@ -682,7 +704,7 @@ mod tests {
             assert_eq!((*account).ordinal, 1);
         }
 
-        let batch = rings.coordinator_rbs[0].drain_batch(64);
+        let batch = rings.coordinator_rbs[0].drain_batch(BATCH_SIZE);
         assert_eq!(batch.slot(0).msg_type, COORD_COMMIT_SUCCESS);
         batch.release();
     }
@@ -699,7 +721,7 @@ mod tests {
 
         actor.handle_prepare(&make_partition_slot(account_id(1), 300, ENTRY_TYPE_DEBIT, 1));
 
-        rings.coordinator_rbs[0].drain_batch(64).release();
+        rings.coordinator_rbs[0].drain_batch(BATCH_SIZE).release();
 
         actor.handle_rollback(&make_rollback_slot(account_id(1), 300, ENTRY_TYPE_DEBIT, 1));
 

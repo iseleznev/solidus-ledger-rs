@@ -18,6 +18,7 @@ use storage::timestamp_index_entry::TimestampIndexEntry;
 use std::collections::HashMap;
 use storage::index_builder::AccountMeta;
 use storage::index_writer::write_index_files;
+use config::config::StorageInFlightMinHeap;
 
 
 const IN_FLIGHT_MIN_HEAP_SEED_K0: u64 = 0x0123456789ABCDEF;
@@ -102,7 +103,12 @@ fn make_writer_with_capacities(
         NoMetadataStrategy,
         dir.to_string(),
         max_ls_file_size,
-        in_flight_min_heap_capacity, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
+        StorageInFlightMinHeap {
+            initial_capacity: in_flight_min_heap_capacity,
+            max_resize_count: 4,
+            growth_factor: 2,
+        },
+        IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
         64, 2, 512,
         16,
         4,

@@ -120,6 +120,26 @@ pub struct DecisionMakerConfig {
     pub coordinator_rb_capacity: usize,
     pub coordinator_rb_batch_size: usize,
     pub flush_done_rb_capacity: usize,
+
+    /// Capacity of the ring a Decision Maker shard publishes journal
+    /// records on, drained by that shard's LS Writer.
+    ///
+    /// It carries its own key because it used to borrow
+    /// `flush-done-rb-capacity`, which sizes the ring carrying
+    /// completion notices back the other way. Two rings pointing in
+    /// opposite directions and carrying unrelated traffic shared one
+    /// number, so tuning either one silently resized the other.
+    pub ls_writer_rb_capacity: usize,
+
+    /// How many journal records an LS Writer takes from its ring in a
+    /// single drain.
+    ///
+    /// The drain is the writer's whole input step, so this is the unit
+    /// of work between two looks at the flush deadline: a larger value
+    /// spreads the ring's barrier over more records, a smaller one
+    /// bounds how long a record already sitting in the flush buffer
+    /// waits before the timeout is consulted again.
+    pub ls_writer_rb_batch_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -147,10 +167,10 @@ pub struct PostingMetadata {
     pub record_size: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "kebab-case")]
 pub struct StorageInFlightMinHeap {
-    pub initial_capacity:  usize,
+    pub initial_capacity: usize,
     pub max_resize_count: u16,
     pub growth_factor: u16,
 }
@@ -241,6 +261,15 @@ impl Config {
         }
         if !self.decision_maker.flush_done_rb_capacity.is_power_of_two() {
             return Err("decision-maker.flush-done-rb-capacity must be a power of two".into());
+        }
+        if !self.decision_maker.ls_writer_rb_capacity.is_power_of_two() {
+            return Err("decision-maker.ls-writer-rb-capacity must be a power of two".into());
+        }
+        if self.decision_maker.ls_writer_rb_batch_size < 2 {
+            return Err("decision-maker.ls-writer-rb-batch-size must be >= 2".into());
+        }
+        if self.decision_maker.ls_writer_rb_batch_size > self.decision_maker.ls_writer_rb_capacity {
+            return Err("decision-maker.ls-writer-rb-batch-size must be <= ls-writer-rb-capacity".into());
         }
         if self.pipeline.count == 0 {
             return Err("pipeline.count must be > 0".into());
@@ -444,6 +473,8 @@ decision-maker:
   coordinator-rb-capacity: 65536
   coordinator-rb-batch-size: 128
   flush-done-rb-capacity: 4096
+  ls-writer-rb-capacity: 4096
+  ls-writer-rb-batch-size: 64
 storage:
   flush-timeout-ms: 2
   flush-max-buffer-posting-records: 512
@@ -485,6 +516,8 @@ storage:
         assert_eq!(config.decision_maker.coordinator_rb_capacity, 65536);
         assert_eq!(config.decision_maker.coordinator_rb_batch_size, 128);
         assert_eq!(config.decision_maker.flush_done_rb_capacity, 4096);
+        assert_eq!(config.decision_maker.ls_writer_rb_capacity, 4096);
+        assert_eq!(config.decision_maker.ls_writer_rb_batch_size, 64);
         assert_eq!(config.storage.flush_timeout_ms, 2);
         assert_eq!(config.storage.flush_max_buffer_posting_records, 512);
         assert_eq!(config.storage.current_files_directory, "data/ls");
@@ -651,17 +684,78 @@ storage:
 
     #[test]
     fn validate_capacity_not_power_of_two() {
-        let yaml = VALID_YAML.replace("incoming-rb-capacity: 1024", "incoming_rb_capacity: 1000");
-        let path = write_temp_config("bad-capacity", &yaml);
-        let result = Config::load(&path);
-        assert!(result.is_err());
+        let yaml = VALID_YAML.replace("incoming-rb-capacity: 1024", "incoming-rb-capacity: 1000");
+        let config: Config = serde_yaml::from_str(&yaml).expect("yaml must parse");
+        let error = config
+            .validate()
+            .expect_err("a non-power-of-two capacity must refuse to start");
+        assert!(
+            error.to_string().contains("incoming-rb-capacity"),
+            "the message must name the key it rejects: {error}",
+        );
     }
 
     #[test]
     fn validate_batch_exceeds_capacity() {
-        let yaml = VALID_YAML.replace("incoming-rb-batch-size: 64", "incoming_rb_batch: 2048");
-        let path = write_temp_config("batch-exceeds", &yaml);
-        let result = Config::load(&path);
-        assert!(result.is_err());
+        let yaml = VALID_YAML.replace("incoming-rb-batch-size: 64", "incoming-rb-batch-size: 2048");
+        let config: Config = serde_yaml::from_str(&yaml).expect("yaml must parse");
+        let error = config
+            .validate()
+            .expect_err("a batch larger than the ring must refuse to start");
+        assert!(
+            error.to_string().contains("incoming-rb-batch-size"),
+            "the message must name the key it rejects: {error}",
+        );
+    }
+
+    #[test]
+    fn validate_ls_writer_rb_capacity_not_power_of_two() {
+        let yaml = VALID_YAML.replace("ls-writer-rb-capacity: 4096", "ls-writer-rb-capacity: 3000");
+        let config: Config = serde_yaml::from_str(&yaml).expect("yaml must parse");
+        let error = config
+            .validate()
+            .expect_err("the ring itself asserts a power of two, so startup must say so first");
+        assert!(
+            error.to_string().contains("ls-writer-rb-capacity"),
+            "the message must name the key it rejects: {error}",
+        );
+    }
+
+    #[test]
+    fn validate_ls_writer_rb_batch_size_above_capacity() {
+        let yaml = VALID_YAML.replace("ls-writer-rb-batch-size: 64", "ls-writer-rb-batch-size: 8192");
+        let config: Config = serde_yaml::from_str(&yaml).expect("yaml must parse");
+        let error = config
+            .validate()
+            .expect_err("a drain larger than the ring can never be satisfied");
+        assert!(
+            error.to_string().contains("ls-writer-rb-batch-size"),
+            "the message must name the key it rejects: {error}",
+        );
+    }
+
+    #[test]
+    fn validate_ls_writer_rb_batch_size_below_two() {
+        let yaml = VALID_YAML.replace("ls-writer-rb-batch-size: 64", "ls-writer-rb-batch-size: 1");
+        let config: Config = serde_yaml::from_str(&yaml).expect("yaml must parse");
+        let error = config
+            .validate()
+            .expect_err("a drain of one record pays the ring's barrier once per record");
+        assert!(
+            error.to_string().contains("ls-writer-rb-batch-size"),
+            "the message must name the key it rejects: {error}",
+        );
+    }
+
+    #[test]
+    fn ls_writer_ring_is_sized_independently_of_the_flush_done_ring() {
+        let yaml = VALID_YAML.replace("ls-writer-rb-capacity: 4096", "ls-writer-rb-capacity: 8192");
+        let config: Config = serde_yaml::from_str(&yaml).expect("yaml must parse");
+        config.validate().expect("the two rings are sized by two separate keys");
+        assert_eq!(config.decision_maker.ls_writer_rb_capacity, 8192);
+        assert_eq!(
+            config.decision_maker.flush_done_rb_capacity, 4096,
+            "resizing one ring must leave the other where it was",
+        );
     }
 }

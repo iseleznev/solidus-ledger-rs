@@ -99,8 +99,8 @@ impl<'scope> Worker<'scope> {
                 pipeline_rb,
                 batch_accept_config,
                 pipeline_wait_max_yields,
-                valid_indices: Vec::new(),
-                rejected_sequences: HashSet::new(),
+                valid_indices: Vec::with_capacity(batch_accept_config.max_transfers_per_batch),
+                rejected_sequences: HashSet::with_capacity(batch_accept_config.max_transfers_per_batch),
                 tokens_to_remove: Vec::new(),
                 max_message_payload_bytes,
             }
@@ -499,8 +499,7 @@ impl<'scope> Worker<'scope> {
         valid_indices: &[u32],
         pipeline_wait_max_yields: u32,
     ) -> bool {
-        let Some(mut batch) =
-            pipeline_rb.try_claim_batch(valid_indices.len(), pipeline_wait_max_yields)
+        let Some(mut batch) = pipeline_rb.try_claim_batch(valid_indices.len(), pipeline_wait_max_yields)
         else {
             return false;
         };

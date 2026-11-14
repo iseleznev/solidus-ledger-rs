@@ -1,7 +1,8 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use common::consts::CPU_CACHE_LINE_SIZE;
 use common::u64_pair_to_bytes::u64_pair_to_bytes;
 use ledger::decision_maker::DecisionMaker;
 use ledger::partition_accounts_hash_table::PartitionAccountsHashTable;
@@ -55,6 +56,24 @@ const TEST_PIPELINE_WAIT_MAX_YIELDS: u32 = 64;
 /// The byte budget a test Worker's codec is built with. Generous
 /// enough that no test meets it except the one that is about it.
 const TEST_MAX_MESSAGE_PAYLOAD_BYTES: usize = 1_048_576;
+
+/// Upper bound on how long a test waits for the full two-phase commit
+/// cycle to clear the Transfer Hash Table.
+///
+/// The cycle crosses five detached threads — Pipeline, the partition
+/// Actor's PREPARE, the Decision Maker's COMMIT, the Actor's COMMIT, the
+/// Decision Maker's cleanup — so a test can only state a bound, never a
+/// duration. The bound is deliberately far above anything the cycle
+/// needs, because nothing waits on it in the passing case: it is reached
+/// only when the cycle has genuinely stopped.
+const TRANSFER_HASH_TABLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the drain wait re-reads the table's count.
+///
+/// Short enough that a test finishes about as soon as the cycle does,
+/// long enough that the polling thread is not itself competing for the
+/// cores the server threads need to finish.
+const TRANSFER_HASH_TABLE_POLL_STEP: Duration = Duration::from_millis(5);
 
 fn all_or_nothing_batch_accept_with_bound(max_transfers_per_batch: usize) -> BatchAcceptConfig {
     BatchAcceptConfig {
@@ -125,14 +144,14 @@ fn start_full_server(batch_accept: BatchAcceptConfig) -> FullTestServer {
     });
 
     let pvt_tails_arena: &'static Arena = Box::leak(Box::new(
-        ringbuf::arena::Arena::new(partitions_num * 64).unwrap()
+        ringbuf::arena::Arena::new(partitions_num * CPU_CACHE_LINE_SIZE).unwrap()
     ));
-    let pvt_tails_base = pvt_tails_arena.as_ptr() as *mut u64;
+    let pvt_tails_base = pvt_tails_arena.as_ptr();
 
     for (i, actor_rb) in partition_rbs.iter().enumerate() {
         let paht = PartitionAccountsHashTable::new(64, PARTITION_SEED_K0, PARTITION_SEED_K1).unwrap();
         let pvt = PartitionVersionTable::new(64, PARTITION_SEED_K0, PARTITION_SEED_K1).unwrap();
-        let pvt_tail_addr = unsafe { pvt_tails_base.add(i * 8) } as usize;
+        let pvt_tail_addr = unsafe { pvt_tails_base.add(i * CPU_CACHE_LINE_SIZE) } as usize;
 
         thread::spawn(move || {
             let mut actor = PartitionActor::new(
@@ -172,8 +191,6 @@ fn start_full_server(batch_accept: BatchAcceptConfig) -> FullTestServer {
         acceptor.run().unwrap();
     });
 
-    thread::sleep(Duration::from_millis(50));
-
     FullTestServer {
         addr,
         pipeline_rb,
@@ -210,7 +227,6 @@ fn batch_all_valid_accepted() {
     assert_eq!(status, BatchStatus::Accepted.as_byte());
     assert_eq!(reject_count, 0);
 
-    thread::sleep(Duration::from_millis(50));
 
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 2, "expected 2 transfers in pipeline RB");
@@ -249,7 +265,6 @@ fn batch_all_or_nothing_with_invalid_rejected() {
     assert_eq!(rejects[0].0, REJECT_INVALID_AMOUNT);
     assert_eq!(rejects[0].1, uuid_from_u64(2));
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 0, "pipeline RB should be empty after rejected batch");
     drain.release();
@@ -277,7 +292,6 @@ fn batch_partial_with_rejects() {
     assert_eq!(rejects[0].0, REJECT_INVALID_AMOUNT);
     assert_eq!(rejects[0].1, uuid_from_u64(2));
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 2, "expected 2 valid transfers in pipeline RB");
 
@@ -309,7 +323,6 @@ fn batch_duplicate_transfer_id_rejected() {
     assert_eq!(reject_count, 1);
     assert_eq!(rejects[0].0, REJECT_DUPLICATE_TRANSFER_ID_IN_BATCH);
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 0);
     drain.release();
@@ -407,7 +420,6 @@ fn batch_partial_sequence_group_rejected() {
     let t3_reject = rejects.iter().find(|(_, tid)| *tid == uuid_from_u64(3)).unwrap();
     assert_eq!(t3_reject.0, REJECT_SEQUENCE_GROUP_FAILED);
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 2, "only group A should be in pipeline RB");
     assert_eq!(drain.slot(0).transfer_id, uuid_from_u64(1));
@@ -437,7 +449,6 @@ fn batch_partial_zero_sequence_not_grouped() {
     assert_eq!(rejects[0].0, REJECT_INVALID_AMOUNT);
     assert_eq!(rejects[0].1, uuid_from_u64(2));
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 1);
     assert_eq!(drain.slot(0).transfer_id, uuid_from_u64(1));
@@ -465,7 +476,6 @@ fn batch_partial_all_groups_rejected() {
     assert_eq!(status, BatchStatus::Failed.as_byte());
     assert_eq!(reject_count, 2);
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 0);
     drain.release();
@@ -487,12 +497,7 @@ fn full_pipeline_tht_cleanup() {
     let (status, _, _) = send_batch(&mut stream, batch_id, &[t1, t2]);
     assert_eq!(status, BatchStatus::Accepted.as_byte());
 
-    thread::sleep(Duration::from_millis(500));
-
-    assert_eq!(
-        server.transfer_hash_tables[0].count(), 0,
-        "THT should be empty after full 2PC cycle",
-    );
+    await_empty_transfer_hash_table(&server.transfer_hash_tables[0]);
 }
 
 
@@ -523,12 +528,7 @@ fn full_pipeline_multiple_batches() {
         assert_eq!(status, BatchStatus::Accepted.as_byte());
     }
 
-    thread::sleep(Duration::from_millis(2000));
-
-    assert_eq!(
-        server.transfer_hash_tables[0].count(), 0,
-        "THT should be empty after processing all batches",
-    );
+    await_empty_transfer_hash_table(&server.transfer_hash_tables[0]);
 }
 
 
@@ -545,8 +545,6 @@ fn full_pipeline_rejected_batch_no_tht_entry() {
 
     let (status, _, _) = send_batch(&mut stream, batch_id, &[t1]);
     assert_eq!(status, BatchStatus::Failed.as_byte());
-
-    thread::sleep(Duration::from_millis(200));
 
     assert_eq!(server.transfer_hash_tables[0].count(), 0);
 }
@@ -569,8 +567,7 @@ fn full_pipeline_smoke_test() {
     assert_eq!(status, BatchStatus::Accepted.as_byte());
     assert_eq!(reject_count, 0);
 
-    thread::sleep(Duration::from_millis(200));
-
+    await_empty_transfer_hash_table(&server.transfer_hash_tables[0]);
 }
 
 
@@ -587,7 +584,6 @@ fn empty_batch_is_refused_whole_and_the_connection_survives() {
     assert_eq!(status, BatchStatus::Failed.as_byte());
     assert_eq!(reject_count, 0, "a batch-level refusal names no transfer");
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 0, "an empty batch must reach the ingress ring as nothing");
     drain.release();
@@ -614,7 +610,6 @@ fn batch_above_the_configured_bound_is_refused_whole() {
     assert_eq!(status, BatchStatus::Failed.as_byte());
     assert_eq!(reject_count, 0, "a batch-level refusal names no transfer");
 
-    thread::sleep(Duration::from_millis(50));
     let drain = server.pipeline_rb.drain_batch(64);
     assert_eq!(drain.len(), 0, "an oversized batch must cost no per-transfer work");
     drain.release();
@@ -743,8 +738,6 @@ fn start_server(batch_accept: BatchAcceptConfig) -> TestServer {
         acceptor.run().unwrap();
     });
 
-    thread::sleep(Duration::from_millis(50));
-
     TestServer { addr, pipeline_rb }
 }
 
@@ -785,6 +778,16 @@ fn make_transfer(
 
 }
 
+/// Sends one batch and returns the response the Worker wrote for it.
+///
+/// Returning means the ingress ring already holds everything this batch
+/// will ever put there. The Worker publishes its claimed slots, or
+/// decides it will publish none, and only then fills the response and
+/// puts it on the socket — so a caller holding the response is past that
+/// decision, and a later arrival is not something the Worker can still
+/// produce for this batch. No test needs to wait before reading the ring,
+/// and a test that waited anyway was stating its own patience as the
+/// thing under test.
 fn send_batch(
     stream: &mut TcpStream,
     batch_id: [u8; 16],
@@ -834,6 +837,31 @@ fn send_batch(
     }
 
     (status, reject_count, rejects)
+}
+
+/// Waits until the table is empty, failing with what was left behind.
+///
+/// Replaces a fixed sleep followed by a count assertion. A sleep states
+/// the bound and the expected duration as one number, so a cycle that
+/// merely ran slow — a loaded machine, a parallel build — is reported as
+/// a stuck one; the two are separated here, and the failure message
+/// names how many entries survived instead of only that some did.
+fn await_empty_transfer_hash_table(tht: &TransferHashTable) {
+    let deadline = Instant::now() + TRANSFER_HASH_TABLE_DRAIN_TIMEOUT;
+
+    loop {
+        let remaining = tht.count();
+        if remaining == 0 {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "THT still holds {remaining} entries after {TRANSFER_HASH_TABLE_DRAIN_TIMEOUT:?}: the 2PC cycle never completed",
+        );
+
+        thread::sleep(TRANSFER_HASH_TABLE_POLL_STEP);
+    }
 }
 
 fn uuid_from_u64(val: u64) -> [u8; 16] {

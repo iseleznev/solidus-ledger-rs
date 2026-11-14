@@ -34,6 +34,8 @@ decision-maker:
   coordinator-rb-capacity: 65536
   coordinator-rb-batch-size: 128
   flush-done-rb-capacity: 4096
+  ls-writer-rb-capacity: 4096
+  ls-writer-rb-batch-size: 64
 
 storage:
   flush-timeout-ms: 2
@@ -53,8 +55,8 @@ storage:
   file-protection:
     immutable-enabled: true
     watch-enabled: true
-    recheck-interval-seconds: 3600,
-    recheck-batch-size: 10,
+    recheck-interval-seconds: 3600
+    recheck-batch-size: 10
     recheck-depth-files: 1000
     recheck-depth-days: 30
     recheck-allowed-windows:

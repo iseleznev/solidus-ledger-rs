@@ -13,6 +13,7 @@ use crate::recovery::recover_checkpoint_state;
 use crate::recovery::recover_ls_state;
 use crate::signing_strategy::SigningStrategy;
 use chrono::Local;
+use config::config::StorageInFlightMinHeap;
 use common::make_test_dir::make_test_dir;
 use common::mem_barrier::release_store_u64;
 use pipeline::in_flight_min_heap::InFlightMinHeap;
@@ -116,7 +117,7 @@ impl<'scope, T: FlushBackend, S: SigningStrategy + Send, M: MetadataStrategy + S
         metadata_strategy: M,
         ls_directory: String,
         max_ls_file_size: usize,
-        in_flight_min_heap_capacity: usize,
+        in_flight_min_heap_config: StorageInFlightMinHeap,
         in_flight_min_heap_seed_k0: u64,
         in_flight_min_heap_seed_k1: u64,
         batch_size: usize,
@@ -165,11 +166,11 @@ impl<'scope, T: FlushBackend, S: SigningStrategy + Send, M: MetadataStrategy + S
             current_ls_file_path: String::new(),
             max_ls_file_size,
             in_flight_min_heap: InFlightMinHeap::new(
-                in_flight_min_heap_capacity,
+                in_flight_min_heap_config.initial_capacity,
                 in_flight_min_heap_seed_k0,
                 in_flight_min_heap_seed_k1,
-                4,
-                2,
+                in_flight_min_heap_config.max_resize_count as u32,
+                in_flight_min_heap_config.growth_factor as usize,
             ),
             batch_size,
             buffer_arena,
@@ -977,6 +978,15 @@ mod tests {
     const K0: u64 = 0x0123456789ABCDEF;
     const K1: u64 = 0xFEDCBA9876543210;
 
+    /// The heap every writer in this module is built with: room for the
+    /// handful of in-flight records a test stages, and the resize rules
+    /// the shipped configuration carries.
+    const IN_FLIGHT_MIN_HEAP: StorageInFlightMinHeap = StorageInFlightMinHeap {
+        initial_capacity: 64,
+        max_resize_count: 4,
+        growth_factor: 2,
+    };
+
 
     const MAX_FILES: usize = 8;
 
@@ -1107,7 +1117,7 @@ mod tests {
             NoMetadataStrategy,
             dir.to_string(),
             1024 * 1024,
-            64,
+            IN_FLIGHT_MIN_HEAP,
             K0,
             K1,
             64,
@@ -1150,7 +1160,7 @@ mod tests {
             metadata,
             "/tmp/solidus-test".to_string(),
             1024 * 1024,
-            64, K0, K1,
+            IN_FLIGHT_MIN_HEAP, K0, K1,
             64, 2, 512,
             16,
             4,
@@ -1229,7 +1239,7 @@ mod tests {
             NoMetadataStrategy,
             "/tmp/solidus-test".to_string(),
             1024 * 1024,
-            64, K0, K1,
+            IN_FLIGHT_MIN_HEAP, K0, K1,
             64, 2, 512,
             16,
             4,
@@ -1266,7 +1276,7 @@ mod tests {
             NoMetadataStrategy,
             "/tmp/solidus-test".to_string(),
             max_size,
-            64,
+            IN_FLIGHT_MIN_HEAP,
             K0,
             K1,
             64,
@@ -2139,7 +2149,7 @@ mod tests {
         let mut writer = LsWriter::new(
             0, &rings.ls_writer_rb, &rings.flush_done_rb, committed_gsn_ptr,
             MockFlushBackend::new(), NoSigningStrategy, NoMetadataStrategy,
-            dir.to_string(), 1024 * 1024, 64, K0, K1, 64, 2, 512, 16, 4,
+            dir.to_string(), 1024 * 1024, IN_FLIGHT_MIN_HEAP, K0, K1, 64, 2, 512, 16, 4,
             0, manifest, false,index_tx,
         );
         writer.startup();
@@ -2174,7 +2184,7 @@ mod tests {
         let mut writer = LsWriter::new(
             0, &rings.ls_writer_rb, &rings.flush_done_rb, committed_gsn_ptr,
             MockFlushBackend::new(), NoSigningStrategy, NoMetadataStrategy,
-            dir.to_string(), 1024 * 1024, 64, K0, K1, 64, 2, 512, 16, 4,
+            dir.to_string(), 1024 * 1024, IN_FLIGHT_MIN_HEAP, K0, K1, 64, 2, 512, 16, 4,
             0, manifest, false, index_tx,
         );
         writer.startup();
@@ -2224,7 +2234,7 @@ mod tests {
         let mut writer = LsWriter::new(
             0, &rings.ls_writer_rb, &rings.flush_done_rb, committed_gsn_ptr,
             MockFlushBackend::new(), NoSigningStrategy, NoMetadataStrategy,
-            dir.to_string(), 1024, 64, K0, K1, 64, 2, 512, 16, 4,
+            dir.to_string(), 1024, IN_FLIGHT_MIN_HEAP, K0, K1, 64, 2, 512, 16, 4,
             0, manifest, false, index_tx,
         );
         writer.startup();
@@ -2534,7 +2544,7 @@ mod tests {
             let mut writer = LsWriter::new(
                 0, &rings.ls_writer_rb, &rings.flush_done_rb, committed_gsn_ptr,
                 PortableFlushBackend::new(), NoSigningStrategy, NoMetadataStrategy,
-                dir.to_string(), 1024 * 1024, 64, K0, K1,
+                dir.to_string(), 1024 * 1024, IN_FLIGHT_MIN_HEAP, K0, K1,
                 64, 2, 512, 16,
                 4, 0, manifest, false, index_tx,
             );
@@ -2573,7 +2583,7 @@ mod tests {
             let mut writer = LsWriter::new(
                 0, &rings.ls_writer_rb, &rings.flush_done_rb, committed_gsn_ptr,
                 PortableFlushBackend::new(), NoSigningStrategy, NoMetadataStrategy,
-                dir.to_string(), 1024 * 1024, 64, K0, K1,
+                dir.to_string(), 1024 * 1024, IN_FLIGHT_MIN_HEAP, K0, K1,
                 64, 2, 512, 16, 4, 0,
                 manifest, false, index_tx,
             );
@@ -2632,7 +2642,7 @@ mod tests {
         let mut writer = LsWriter::new(
             0, &rings.ls_writer_rb, &rings.flush_done_rb, committed_gsn_ptr,
             MockFlushBackend::new(), NoSigningStrategy, NoMetadataStrategy,
-            dir.to_string(), 4096, 64, K0, K1, 64, 2, 512, 16, 4,
+            dir.to_string(), 4096, IN_FLIGHT_MIN_HEAP, K0, K1, 64, 2, 512, 16, 4,
             0, manifest, false, index_tx,
         );
         writer.startup();

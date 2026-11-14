@@ -230,6 +230,24 @@ mod tests {
     const TRANSFER_HASH_TABLE_SEED_K0: u64 = 0x0123456789ABCDEF;
     const TRANSFER_HASH_TABLE_SEED_K1: u64 = 0xFEDCBA9876543210;
 
+    /// Capacity of every ring a test in this module builds.
+    ///
+    /// A ring asserts a power of two, and a producer blocks on a full
+    /// one: the value has to stay above the number of slots any single
+    /// test stages, or the staging loop never returns.
+    const RING_CAPACITY: usize = 64;
+
+    /// How many slots a test drains in one call, and the batch size the
+    /// component under test is built with.
+    ///
+    /// Set to the ring's capacity so a single drain always empties what
+    /// the test staged and an assertion over the result cannot miss a
+    /// slot left behind.
+    const BATCH_SIZE: usize = 64;
+
+    /// Slot count of the table a test stages its transfers into.
+    const TRANSFER_HASH_TABLE_CAPACITY: usize = 64;
+
     fn make_incoming(debit: [u8; 16], credit: [u8; 16], amount: i64) -> IncomingSlot {
         let mut slot = IncomingSlot::zeroed();
         slot.transfer_id = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -247,12 +265,12 @@ mod tests {
     fn produces_two_partition_slots() {
         let num_partitions = 16;
         let partition_rbs: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
         let overrides = PartitionAssignmentsOverrides::empty();
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
 
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
 
@@ -261,7 +279,7 @@ mod tests {
 
         let mut total = 0;
         for partition_rb in &partition_rbs {
-            let batch = partition_rb.drain_batch(64);
+            let batch = partition_rb.drain_batch(BATCH_SIZE);
             total += batch.len();
             batch.release();
         }
@@ -272,12 +290,12 @@ mod tests {
     fn debit_and_credit_entries() {
         let num_partitions = 16;
         let partition_rbs: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
         let overrides = PartitionAssignmentsOverrides::empty();
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
 
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
         let debit_acc = account_id(10);
@@ -288,7 +306,7 @@ mod tests {
 
         let mut entries: Vec<PartitionSlot> = Vec::new();
         for partition_rb in &partition_rbs {
-            let batch = partition_rb.drain_batch(64);
+            let batch = partition_rb.drain_batch(BATCH_SIZE);
             for i in 0..batch.len() {
                 entries.push(*batch.slot(i));
             }
@@ -313,12 +331,12 @@ mod tests {
     fn same_account_same_partition() {
         let num_partitions = 16;
         let partition_rb: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
         let overrides = PartitionAssignmentsOverrides::empty();
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
 
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
         let acc = account_id(42);
@@ -331,7 +349,7 @@ mod tests {
 
         let mut debit_partitions = Vec::new();
         for (p, rb) in partition_rb.iter().enumerate() {
-            let batch = rb.drain_batch(64);
+            let batch = rb.drain_batch(BATCH_SIZE);
             for i in 0..batch.len() {
                 let entry = batch.slot(i);
                 if entry.entry_type == ENTRY_TYPE_DEBIT {
@@ -352,12 +370,12 @@ mod tests {
     fn partition_routing_uses_account_not_transfer() {
         let num_partitions = 16;
         let partition_rbs: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
         let overrides = PartitionAssignmentsOverrides::empty();
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
 
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
 
@@ -366,7 +384,7 @@ mod tests {
 
         let mut entries = Vec::new();
         for partition_rb in &partition_rbs {
-            let batch = partition_rb.drain_batch(64);
+            let batch = partition_rb.drain_batch(BATCH_SIZE);
             for i in 0..batch.len() {
                 entries.push(*batch.slot(i));
             }
@@ -381,7 +399,7 @@ mod tests {
     fn override_routes_to_specified_partition() {
         let num_partitions = 16;
         let partition_rb: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
         let target_partition = 5;
@@ -390,15 +408,15 @@ mod tests {
         let mut overrides_map = std::collections::HashMap::new();
         overrides_map.insert(hot_account, target_partition);
         let overrides = PartitionAssignmentsOverrides::from_map(overrides_map);
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
 
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
 
         let slot = make_incoming(hot_account, account_id(100), 500);
         handler.handle(&slot, 1, &partition_rb);
 
-        let batch = partition_rb[target_partition].drain_batch(64);
+        let batch = partition_rb[target_partition].drain_batch(BATCH_SIZE);
         let mut found_debit = false;
         for i in 0..batch.len() {
             if batch.slot(i).entry_type == ENTRY_TYPE_DEBIT {
@@ -414,11 +432,11 @@ mod tests {
     fn partition_slot_has_tht_offset_and_shard_id() {
         let num_partitions = 16;
         let partition_rbs: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
 
         let overrides = PartitionAssignmentsOverrides::empty();
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
@@ -428,7 +446,7 @@ mod tests {
 
         let mut entries = Vec::new();
         for partition_rb in &partition_rbs {
-            let batch = partition_rb.drain_batch(64);
+            let batch = partition_rb.drain_batch(BATCH_SIZE);
             for i in 0..batch.len() {
                 entries.push(*batch.slot(i));
             }
@@ -446,11 +464,11 @@ mod tests {
     fn tht_slot_published_after_handle() {
         let num_partitions = 16;
         let partition_rbs: Vec<MpscRingBuffer<PartitionSlot>> = (0..num_partitions)
-            .map(|_| MpscRingBuffer::new(64).unwrap())
+            .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
             .collect();
 
-        let tht = vec![TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
-        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(64).unwrap()];
+        let tht = vec![TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap()];
+        let ls_writer_rbs = vec![MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap()];
         let overrides = PartitionAssignmentsOverrides::empty();
         let mut handler = LedgerPipelineHandler::new(PARTITION_SEED_K0, PARTITION_SEED_K1, num_partitions, overrides, &tht, &ls_writer_rbs, 1);
 
@@ -459,7 +477,7 @@ mod tests {
 
         let mut tht_offset = 0u32;
         for partition_rb in &partition_rbs {
-            let batch = partition_rb.drain_batch(64);
+            let batch = partition_rb.drain_batch(BATCH_SIZE);
             if batch.len() > 0 {
                 tht_offset = batch.slot(0).transfer_hash_table_offset;
             }

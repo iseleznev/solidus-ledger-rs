@@ -17,9 +17,19 @@ use storage::ls_meta_file_header::LsMetaFileHeader;
 use storage::checkpoint_file_header::CheckpointFileHeader;
 use storage::manifest::Manifest;
 use storage::recovery::recover_checkpoint_state;
+use config::config::StorageInFlightMinHeap;
 
 const IN_FLIGHT_MIN_HEAP_SEED_K0: u64 = 0x0123456789ABCDEF;
 const IN_FLIGHT_MIN_HEAP_SEED_K1: u64 = 0xFEDCBA9876543210;
+
+/// The heap every writer in this file is built with: room for the few
+/// in-flight records a rotation test stages, and the resize rules the
+/// shipped configuration carries.
+const IN_FLIGHT_MIN_HEAP: StorageInFlightMinHeap = StorageInFlightMinHeap {
+    initial_capacity: 64,
+    max_resize_count: 4,
+    growth_factor: 2,
+};
 
 static mut TEST_COMMITTED_GSN: u64 = 0;
 
@@ -61,7 +71,7 @@ fn make_writer(
         NoMetadataStrategy,
         dir.to_string(),
         max_ls_file_size,
-        64, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
+        IN_FLIGHT_MIN_HEAP, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
         64, 2, 512,
         16,
         4,
@@ -107,7 +117,7 @@ fn make_writer_with_signing(
         NoMetadataStrategy,
         dir.to_string(),
         max_ls_file_size,
-        64, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
+        IN_FLIGHT_MIN_HEAP, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
         64, 2, 512,
         16,
         4,
@@ -151,7 +161,7 @@ fn make_writer_with_metadata(
         metadata,
         dir.to_string(),
         max_ls_file_size,
-        64, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
+        IN_FLIGHT_MIN_HEAP, IN_FLIGHT_MIN_HEAP_SEED_K0, IN_FLIGHT_MIN_HEAP_SEED_K1,
         64, 2, 512,
         16,
         4,

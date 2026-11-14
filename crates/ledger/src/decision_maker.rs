@@ -313,6 +313,24 @@ mod tests {
     const TRANSFER_HASH_TABLE_SEED_K0: u64 = 0x0123456789ABCDEF;
     const TRANSFER_HASH_TABLE_SEED_K1: u64 = 0xFEDCBA9876543210;
 
+    /// Capacity of every ring a test in this module builds.
+    ///
+    /// A ring asserts a power of two, and a producer blocks on a full
+    /// one: the value has to stay above the number of slots any single
+    /// test stages, or the staging loop never returns.
+    const RING_CAPACITY: usize = 64;
+
+    /// How many slots a test drains in one call, and the batch size the
+    /// component under test is built with.
+    ///
+    /// Set to the ring's capacity so a single drain always empties what
+    /// the test staged and an assertion over the result cannot miss a
+    /// slot left behind.
+    const BATCH_SIZE: usize = 64;
+
+    /// Slot count of the table a test stages its one transfer into.
+    const TRANSFER_HASH_TABLE_CAPACITY: usize = 64;
+
     fn account_id(val: u64) -> [u8; 16] {
         u64_pair_to_bytes(0, val)
     }
@@ -357,7 +375,7 @@ mod tests {
         /// Builds the rings with one transfer already inserted and published
         /// into the table, which is the starting state every 2PC test needs.
         fn with_transfer(num_partitions: usize) -> Self {
-            let transfer_hash_table = TransferHashTable::new(64, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap();
+            let transfer_hash_table = TransferHashTable::new(TRANSFER_HASH_TABLE_CAPACITY, TRANSFER_HASH_TABLE_SEED_K0, TRANSFER_HASH_TABLE_SEED_K1, 8).unwrap();
 
             let tht_offset = unsafe {
                 let transfer_hash_table_offset = transfer_hash_table.insert(
@@ -374,13 +392,13 @@ mod tests {
             };
 
             Self {
-                coordinator_rb: MpscRingBuffer::<CoordinatorSlot>::new(64).unwrap(),
+                coordinator_rb: MpscRingBuffer::<CoordinatorSlot>::new(RING_CAPACITY).unwrap(),
                 transfer_hash_table,
                 partition_rbs: (0..num_partitions)
-                    .map(|_| MpscRingBuffer::new(64).unwrap())
+                    .map(|_| MpscRingBuffer::new(RING_CAPACITY).unwrap())
                     .collect(),
-                ls_writer_rb: MpscRingBuffer::<LsWriterSlot>::new(64).unwrap(),
-                flush_done_rb: MpscRingBuffer::<FlushDoneSlot>::new(64).unwrap(),
+                ls_writer_rb: MpscRingBuffer::<LsWriterSlot>::new(RING_CAPACITY).unwrap(),
+                flush_done_rb: MpscRingBuffer::<FlushDoneSlot>::new(RING_CAPACITY).unwrap(),
                 tht_offset,
             }
         }
@@ -393,7 +411,7 @@ mod tests {
                 &self.partition_rbs,
                 &self.ls_writer_rb,
                 &self.flush_done_rb,
-                64,
+                BATCH_SIZE,
             )
         }
     }
@@ -440,7 +458,7 @@ mod tests {
         *second_claim.as_mut() = msg2;
         second_claim.publish();
 
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         assert_eq!(count, 2);
 
@@ -455,7 +473,7 @@ mod tests {
 
         let mut total_commits = 0;
         for rb in partition_rbs {
-            let b = rb.drain_batch(64);
+            let b = rb.drain_batch(BATCH_SIZE);
             for i in 0..b.len() {
                 assert_eq!(b.slot(i).msg_type, MSG_TYPE_COMMIT);
                 total_commits += 1;
@@ -485,7 +503,7 @@ mod tests {
         *fail_vote_claim.as_mut() = make_coord_msg(COORD_PREPARE_FAIL, tht_offset, 10, 1);
         fail_vote_claim.publish();
 
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
@@ -498,7 +516,7 @@ mod tests {
 
         let mut total_rollbacks = 0;
         for rb in partition_rbs {
-            let b = rb.drain_batch(64);
+            let b = rb.drain_batch(BATCH_SIZE);
             for i in 0..b.len() {
                 assert_eq!(b.slot(i).msg_type, MSG_TYPE_ROLLBACK);
                 total_rollbacks += 1;
@@ -526,13 +544,13 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_PREPARE_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
 
         for rb in partition_rbs {
-            let b = rb.drain_batch(64);
+            let b = rb.drain_batch(BATCH_SIZE);
             b.release();
         }
 
@@ -541,7 +559,7 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_COMMIT_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
@@ -573,20 +591,20 @@ mod tests {
         *fail_vote_claim.as_mut() = make_coord_msg(COORD_PREPARE_FAIL, tht_offset, 10, 1);
         fail_vote_claim.publish();
 
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
 
         for rb in partition_rbs {
-            rb.drain_batch(64).release();
+            rb.drain_batch(BATCH_SIZE).release();
         }
 
         let mut claim = coordinator_rb.claim();
         *claim.as_mut() = make_coord_msg(COORD_ROLLBACK_SUCCESS, tht_offset, 0, 0);
         claim.publish();
 
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
@@ -612,14 +630,14 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_PREPARE_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
 
         let mut commits: Vec<PartitionSlot> = Vec::new();
         for rb in partition_rbs {
-            let b = rb.drain_batch(64);
+            let b = rb.drain_batch(BATCH_SIZE);
             for i in 0..b.len() {
                 commits.push(*b.slot(i));
             }
@@ -657,7 +675,7 @@ mod tests {
         *claim.as_mut() = make_coord_msg(COORD_PREPARE_SUCCESS, tht_offset, 0, 0);
         claim.publish();
 
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         let count = batch.len();
         dm.process_batch(&batch, count);
         batch.release();
@@ -687,12 +705,12 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_PREPARE_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         dm.process_batch(&batch, batch.len());
         batch.release();
 
         for rb in partition_rbs {
-            rb.drain_batch(64).release();
+            rb.drain_batch(BATCH_SIZE).release();
         }
 
         for _ in 0..2 {
@@ -700,11 +718,11 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_COMMIT_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         dm.process_batch(&batch, batch.len());
         batch.release();
 
-        let ls_batch = ls_writer_rb.drain_batch(64);
+        let ls_batch = ls_writer_rb.drain_batch(BATCH_SIZE);
         let mut flush_markers = 0;
         for i in 0..ls_batch.len() {
             if ls_batch.slot(i).msg_type == LS_MSG_FLUSH_MARKER {
@@ -736,12 +754,12 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_PREPARE_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         dm.process_batch(&batch, batch.len());
         batch.release();
 
         for rb in partition_rbs {
-            rb.drain_batch(64).release();
+            rb.drain_batch(BATCH_SIZE).release();
         }
 
         for _ in 0..2 {
@@ -749,7 +767,7 @@ mod tests {
             *claim.as_mut() = make_coord_msg(COORD_COMMIT_SUCCESS, tht_offset, 0, 0);
             claim.publish();
         }
-        let batch = dm.coordinator_rb.drain_batch(64);
+        let batch = dm.coordinator_rb.drain_batch(BATCH_SIZE);
         dm.process_batch(&batch, batch.len());
         batch.release();
 

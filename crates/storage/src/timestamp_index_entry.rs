@@ -1,3 +1,12 @@
+/// One entry of the timestamp index, exactly as it lies in the index file.
+///
+/// The layout is fixed rather than left to the compiler. Rust makes no
+/// promise about field order in an ordinary struct and is free to reorder
+/// fields to save space, so a struct read back from a file must state its
+/// layout explicitly — otherwise the format on disk is whatever that
+/// build of that compiler happened to choose, and a later build may read
+/// the two fields the other way round.
+#[repr(C)]
 pub struct TimestampIndexEntry {
     pub timestamp_ns: u64,
     pub ls_offset: u64,

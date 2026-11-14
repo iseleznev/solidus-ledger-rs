@@ -2,7 +2,7 @@ use std::thread;
 use std::sync::mpsc;
 use common::consts::CPU_CACHE_LINE_SIZE;
 use common::generate_random_u64::generate_random_u64;
-use config::config::{Config, PartitionAccountAssignmentConfig};
+use config::config::{Config, PartitionAccountAssignmentConfig, StorageInFlightMinHeap};
 use ledger::ledger_pipeline_handler::LedgerPipelineHandler;
 use ledger::partition_accounts_hash_table::PartitionAccountsHashTable;
 use ledger::partition_actor::PartitionActor;
@@ -124,7 +124,7 @@ fn main() {
 
     let ls_writer_rbs: Vec<MpscRingBuffer<LsWriterSlot>> = (0..decision_maker_shards)
         .map(
-            |_| MpscRingBuffer::<LsWriterSlot>::new(config.decision_maker.flush_done_rb_capacity)
+            |_| MpscRingBuffer::<LsWriterSlot>::new(config.decision_maker.ls_writer_rb_capacity)
                 .expect("Failed to create LS Writer Ring Buffer")
         ).collect();
 
@@ -150,7 +150,7 @@ fn main() {
 
     let partition_version_table_arena = ringbuf::arena::Arena::new(partitions_count * CPU_CACHE_LINE_SIZE)
         .expect("Failed to create partition version table arena");
-    let partition_version_table_tails_base = partition_version_table_arena.as_ptr() as *mut u64;
+    let partition_version_table_tails_base = partition_version_table_arena.as_ptr();
 
     let ls_files_directory = config.storage.current_files_directory.clone();
     std::fs::create_dir_all(&ls_files_directory)
@@ -279,7 +279,7 @@ fn main() {
                 partition_version_table_seed_k1,
             ).expect("Failed to create partition version table for actor");
 
-            let partition_version_table_tail_addr = unsafe { partition_version_table_tails_base.add(i * 8) } as usize;
+            let partition_version_table_tail_addr = unsafe { partition_version_table_tails_base.add(i * CPU_CACHE_LINE_SIZE) } as usize;
 
             let actor_coordinator_rbs: &[MpscRingBuffer<CoordinatorSlot>] = &coordinator_rbs;
             let actor_ls_writer_rbs: &[MpscRingBuffer<LsWriterSlot>] = &ls_writer_rbs;
@@ -367,6 +367,8 @@ fn main() {
             let max_ls_file_size = config.storage.max_ls_file_size_mb * 1024 * 1024;
             let flush_timeout_ms = config.storage.flush_timeout_ms;
             let flush_max_buffer = config.storage.flush_max_buffer_posting_records;
+            let ls_writer_rb_batch_size = config.decision_maker.ls_writer_rb_batch_size;
+            let in_flight_min_heap = config.storage.in_flight_min_heap;
             let partition_count = config.partitions.count as u16;
 
             let ls_writer_committed_gsn = unsafe {
@@ -390,6 +392,7 @@ fn main() {
                         scope,
                         i, ls_writer_rb, ls_writer_flush_done_rb, ls_writer_committed_gsn,
                         backend, ls_directory, max_ls_file_size,
+                        ls_writer_rb_batch_size, in_flight_min_heap,
                         flush_timeout_ms, flush_max_buffer, partition_count,
                         signing_enabled, metadata_enabled, metadata_record_size,
                         checkpoint_prealloc_multiplier,
@@ -407,6 +410,7 @@ fn main() {
                         scope,
                         i, ls_writer_rb, ls_writer_flush_done_rb, ls_writer_committed_gsn,
                         backend, ls_directory, max_ls_file_size,
+                        ls_writer_rb_batch_size, in_flight_min_heap,
                         flush_timeout_ms, flush_max_buffer, partition_count,
                         signing_enabled, metadata_enabled, metadata_record_size,
                         checkpoint_prealloc_multiplier,
@@ -427,6 +431,7 @@ fn main() {
                     scope,
                     i, ls_writer_rb, ls_writer_flush_done_rb, ls_writer_committed_gsn,
                     backend, ls_directory, max_ls_file_size,
+                    ls_writer_rb_batch_size, in_flight_min_heap,
                     flush_timeout_ms, flush_max_buffer, partition_count,
                     signing_enabled, metadata_enabled, metadata_record_size,
                     checkpoint_prealloc_multiplier,
@@ -484,6 +489,8 @@ fn spawn_ls_writer_thread<'scope, 'env, T, S, M>(
     metadata: M,
     ls_directory: String,
     max_ls_file_size: usize,
+    ls_writer_rb_batch_size: usize,
+    in_flight_min_heap: StorageInFlightMinHeap,
     flush_timeout_ms: u64,
     flush_max_buffer_posting_records: usize,
     partition_count: u16,
@@ -511,10 +518,10 @@ fn spawn_ls_writer_thread<'scope, 'env, T, S, M>(
                     metadata,
                     ls_directory,
                     max_ls_file_size,
-                    1024,
+                    in_flight_min_heap,
                     generate_random_u64(),
                     generate_random_u64(),
-                    CPU_CACHE_LINE_SIZE,
+                    ls_writer_rb_batch_size,
                     flush_timeout_ms,
                     flush_max_buffer_posting_records,
                     partition_count,
@@ -538,6 +545,8 @@ fn spawn_with_strategies<'scope, 'env, T: FlushBackend + Send + 'scope>(
     backend: T,
     ls_directory: String,
     max_ls_file_size: usize,
+    ls_writer_rb_batch_size: usize,
+    in_flight_min_heap: StorageInFlightMinHeap,
     flush_timeout_ms: u64,
     flush_max_buffer: usize,
     partition_count: u16,
@@ -565,6 +574,7 @@ fn spawn_with_strategies<'scope, 'env, T: FlushBackend + Send + 'scope>(
                 id, ls_writer_rb, flush_done_rb, committed_gsn_addr,
                 backend, signing, metadata,
                 ls_directory, max_ls_file_size,
+                ls_writer_rb_batch_size, in_flight_min_heap,
                 flush_timeout_ms, flush_max_buffer, partition_count,
                 checkpoint_prealloc_multiplier,
                 rules_checksum, manifest,
@@ -577,6 +587,7 @@ fn spawn_with_strategies<'scope, 'env, T: FlushBackend + Send + 'scope>(
                 id, ls_writer_rb, flush_done_rb, committed_gsn_addr,
                 backend, signing, NoMetadataStrategy,
                 ls_directory, max_ls_file_size,
+                ls_writer_rb_batch_size, in_flight_min_heap,
                 flush_timeout_ms, flush_max_buffer, partition_count,
                 checkpoint_prealloc_multiplier,
                 rules_checksum, manifest,
@@ -592,6 +603,7 @@ fn spawn_with_strategies<'scope, 'env, T: FlushBackend + Send + 'scope>(
                 id, ls_writer_rb, flush_done_rb, committed_gsn_addr,
                 backend, NoSigningStrategy, metadata,
                 ls_directory, max_ls_file_size,
+                ls_writer_rb_batch_size, in_flight_min_heap,
                 flush_timeout_ms, flush_max_buffer, partition_count,
                 checkpoint_prealloc_multiplier,
                 rules_checksum, manifest,
@@ -604,6 +616,7 @@ fn spawn_with_strategies<'scope, 'env, T: FlushBackend + Send + 'scope>(
                 id, ls_writer_rb, flush_done_rb, committed_gsn_addr,
                 backend, NoSigningStrategy, NoMetadataStrategy,
                 ls_directory, max_ls_file_size,
+                ls_writer_rb_batch_size, in_flight_min_heap,
                 flush_timeout_ms, flush_max_buffer, partition_count,
                 checkpoint_prealloc_multiplier,
                 rules_checksum, manifest,
